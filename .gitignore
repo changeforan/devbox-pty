@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.log
+*.pid
+token
+hosts.json
+.DS_Store

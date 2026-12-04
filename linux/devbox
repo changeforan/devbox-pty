@@ -1,0 +1,457 @@
+#!/usr/bin/env python3
+"""
+devbox-pty: Native Linux/macOS terminal client for Windows ConPTY over Azure Dev Tunnels.
+
+Usage:
+  devbox                                        # Connect to default Windows devbox
+  devbox <name>                                 # Connect to a specific configured devbox
+  devbox <name> -- <cmd...>                     # Run a command/shell on a specific devbox
+  devbox -c "<cmd>"                             # Run a command/shell on the default devbox
+  devbox add <name> [--tunnel ID] [--port N] [--token HEX] [--default]
+  devbox list                                   # Show all configured devboxes
+  devbox default <name>                         # Change default devbox
+  devbox remove <name>                          # Remove a devbox entry
+"""
+
+import argparse
+import fcntl
+import getpass
+import hashlib
+import hmac
+import json
+import os
+import select
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import termios
+import time
+import tty
+
+CONFIG_DIR = os.path.expanduser(os.environ.get("DEVBOX_CONFIG_DIR", "~/.config/devbox-pty"))
+HOSTS_FILE = os.path.join(CONFIG_DIR, "hosts.json")
+LEGACY_TOKEN_FILE = os.path.expanduser(os.environ.get("DEVBOX_TOKEN_FILE", os.path.join(CONFIG_DIR, "token")))
+STATE_DIR = os.path.expanduser("~/.local/share/devbox-pty")
+
+
+def load_hosts() -> dict:
+    try:
+        with open(HOSTS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, dict):
+                data.setdefault("default", "")
+                data.setdefault("hosts", {})
+                return data
+    except FileNotFoundError:
+        pass
+    return {"default": "", "hosts": {}}
+
+
+def save_hosts(data: dict) -> None:
+    os.makedirs(CONFIG_DIR, mode=0o700, exist_ok=True)
+    os.chmod(CONFIG_DIR, 0o700)
+    tmp = HOSTS_FILE + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, HOSTS_FILE)
+
+
+def parse_hex_token(raw: str) -> bytes:
+    s = raw.strip()
+    try:
+        b = bytes.fromhex(s)
+    except ValueError:
+        print("devbox: token must be a valid hex string.", file=sys.stderr)
+        sys.exit(1)
+    if len(b) < 16:
+        print("devbox: token is too short (expected at least 32 hex chars).", file=sys.stderr)
+        sys.exit(1)
+    return b
+
+
+def port_open(port: int, timeout: float = 0.2) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def resolve_target(host_name: str | None, cli_tunnel: str | None, cli_port: int | None) -> tuple[str, str, int, bytes]:
+    data = load_hosts()
+    hosts = data["hosts"]
+
+    # Explicit CLI override or legacy single-token fallback
+    env_tok = os.environ.get("DEVBOX_TOKEN", "").strip()
+    if host_name and host_name in hosts:
+        entry = hosts[host_name]
+        tunnel = cli_tunnel or entry.get("tunnel") or host_name
+        port = cli_port or int(entry.get("port") or 2222)
+        tok = parse_hex_token(env_tok or entry["token"])
+        return host_name, tunnel, port, tok
+
+    if not host_name:
+        def_name = data.get("default") or (next(iter(hosts)) if hosts else "")
+        if def_name and def_name in hosts:
+            entry = hosts[def_name]
+            tunnel = cli_tunnel or entry.get("tunnel") or def_name
+            port = cli_port or int(entry.get("port") or 2222)
+            tok = parse_hex_token(env_tok or entry["token"])
+            return def_name, tunnel, port, tok
+
+    # Backwards-compatible fallback to ~/.config/devbox-pty/token or DEVBOX_TOKEN
+    if env_tok or os.path.exists(LEGACY_TOKEN_FILE):
+        raw_tok = env_tok
+        if not raw_tok:
+            with open(LEGACY_TOKEN_FILE, "r", encoding="utf-8") as f:
+                raw_tok = f.read().strip()
+        tunnel = cli_tunnel or os.environ.get("DEVBOX_TUNNEL", "my-devbox")
+        port = cli_port or int(os.environ.get("DEVBOX_PORT", "2222"))
+        return host_name or tunnel, tunnel, port, parse_hex_token(raw_tok)
+
+    if host_name:
+        print(f"devbox: unknown host '{host_name}'. Run 'devbox list' or 'devbox add {host_name} ...'.", file=sys.stderr)
+    else:
+        print("devbox: no devboxes configured yet. Run 'devbox add <name> --tunnel <id> --port 2222' first.", file=sys.stderr)
+    sys.exit(1)
+
+
+def connect_or_start_tunnel(name: str, tunnel_id: str, port: int, keep_tunnel: bool) -> tuple[socket.socket, subprocess.Popen | None]:
+    try:
+        return socket.create_connection(("127.0.0.1", port), timeout=10.0), None
+    except OSError:
+        pass
+
+    devtunnel = shutil.which("devtunnel") or os.path.expanduser("~/.local/bin/devtunnel")
+    if not os.path.exists(devtunnel):
+        print("devbox: 'devtunnel' CLI not found. Install it or re-run linux/install.sh.", file=sys.stderr)
+        sys.exit(1)
+
+    os.makedirs(STATE_DIR, exist_ok=True)
+    log_path = os.path.join(STATE_DIR, f"tunnel-{name}.log")
+    log_f = open(log_path, "ab")
+    print(f"Connecting devtunnel '{tunnel_id}' (127.0.0.1:{port})...", file=sys.stderr, flush=True)
+    proc = subprocess.Popen(
+        [devtunnel, "connect", tunnel_id],
+        stdin=subprocess.DEVNULL,
+        stdout=log_f,
+        stderr=subprocess.STDOUT,
+        start_new_session=keep_tunnel,
+    )
+    deadline = time.time() + 18.0
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            print(f"devbox: 'devtunnel connect {tunnel_id}' exited early. See {log_path}", file=sys.stderr)
+            try:
+                with open(log_path, "r", encoding="utf-8", errors="replace") as rf:
+                    print(rf.read()[-800:], file=sys.stderr)
+            except Exception:
+                pass
+            sys.exit(1)
+        try:
+            sock = socket.create_connection(("127.0.0.1", port), timeout=1.0)
+            sock.settimeout(10.0)
+            return sock, proc
+        except OSError:
+            time.sleep(0.2)
+
+    print(f"devbox: timed out waiting for 127.0.0.1:{port} via tunnel '{tunnel_id}'.", file=sys.stderr)
+    print(f"        Check that DevboxPtyAgent is running on the remote Windows machine (log: {log_path}).", file=sys.stderr)
+    proc.terminate()
+    sys.exit(1)
+
+
+def get_term_size() -> tuple[int, int]:
+    try:
+        rows, cols, _, _ = struct.unpack("HHHH", fcntl.ioctl(sys.stdout.fileno(), termios.TIOCGWINSZ, b"\x00" * 8))
+        return max(20, cols), max(5, rows)
+    except Exception:
+        return 120, 36
+
+
+def recv_exact(sock: socket.socket, n: int) -> bytes | None:
+    chunks = []
+    got = 0
+    while got < n:
+        data = sock.recv(n - got)
+        if not data:
+            return None
+        chunks.append(data)
+        got += len(data)
+    return b"".join(chunks)
+
+
+def send_frame(sock: socket.socket, ftype: int, payload: bytes = b"") -> None:
+    sock.sendall(struct.pack("!BI", ftype, len(payload)) + payload)
+
+
+def run_session(sock: socket.socket, port: int, secret: bytes, command: str) -> int:
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+
+    challenge = recv_exact(sock, 32)
+    if challenge is None:
+        print(
+            f"devbox: connection closed during handshake (is devbox-pty-server.ps1 running on remote port {port}?)",
+            file=sys.stderr,
+        )
+        return 1
+
+    cols, rows = get_term_size()
+    cmd_bytes = command.encode("utf-8") if command else b""
+    mac = hmac.new(secret, challenge, hashlib.sha256).digest()
+    sock.sendall(mac + struct.pack("!HHH", cols, rows, len(cmd_bytes)) + cmd_bytes)
+
+    ack = recv_exact(sock, 1)
+    if ack != b"\x00":
+        print("devbox: authentication rejected or remote ConPTY failed to start.", file=sys.stderr)
+        return 1
+
+    sock.settimeout(None)
+
+    stdin_fd = sys.stdin.fileno()
+    stdout_fd = sys.stdout.fileno()
+    is_tty = os.isatty(stdin_fd)
+    old_tcattr = None
+    winch_r, winch_w = os.pipe()
+    os.set_blocking(winch_r, False)
+    os.set_blocking(winch_w, False)
+
+    def on_winch(signum, frame):
+        try:
+            os.write(winch_w, b"w")
+        except OSError:
+            pass
+
+    prev_winch = signal.signal(signal.SIGWINCH, on_winch)
+    exit_code = 0
+    rx_buf = bytearray()
+    last_ping = time.monotonic()
+
+    try:
+        if is_tty:
+            old_tcattr = termios.tcgetattr(stdin_fd)
+            tty.setraw(stdin_fd)
+
+        watch_stdin = True
+        while True:
+            rlist = [sock, winch_r]
+            if watch_stdin:
+                rlist.append(stdin_fd)
+            try:
+                readable, _, _ = select.select(rlist, [], [], 10.0)
+            except InterruptedError:
+                continue
+
+            if not readable:
+                now = time.monotonic()
+                if now - last_ping >= 25.0:
+                    try:
+                        send_frame(sock, 0x04)
+                        last_ping = now
+                    except OSError:
+                        break
+                continue
+
+            if winch_r in readable:
+                try:
+                    os.read(winch_r, 64)
+                except OSError:
+                    pass
+                c, r = get_term_size()
+                try:
+                    send_frame(sock, 0x02, struct.pack("!HH", c, r))
+                except OSError:
+                    break
+
+            if watch_stdin and stdin_fd in readable:
+                data = os.read(stdin_fd, 4096)
+                if not data:
+                    watch_stdin = False
+                else:
+                    try:
+                        send_frame(sock, 0x01, data)
+                        last_ping = time.monotonic()
+                    except OSError:
+                        break
+
+            if sock in readable:
+                chunk = sock.recv(16384)
+                if not chunk:
+                    break
+                rx_buf.extend(chunk)
+                done = False
+                while len(rx_buf) >= 5:
+                    ftype, flen = struct.unpack_from("!BI", rx_buf, 0)
+                    if len(rx_buf) < 5 + flen:
+                        break
+                    payload = bytes(rx_buf[5:5 + flen])
+                    del rx_buf[:5 + flen]
+                    if ftype == 0x01 and payload:
+                        view = memoryview(payload)
+                        off = 0
+                        while off < len(view):
+                            n = os.write(stdout_fd, view[off:])
+                            off += n
+                    elif ftype == 0x03 and flen == 4:
+                        exit_code = struct.unpack("!I", payload)[0]
+                        done = True
+                        break
+                if done:
+                    break
+    finally:
+        signal.signal(signal.SIGWINCH, prev_winch)
+        if old_tcattr is not None:
+            termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_tcattr)
+        for fd in (winch_r, winch_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    return exit_code
+
+
+def cmd_add(argv: list[str]) -> None:
+    p = argparse.ArgumentParser(prog="devbox add", description="Register a Windows devbox host")
+    p.add_argument("name", help="Short local name (e.g. devbox-work)")
+    p.add_argument("--tunnel", default="", help="Azure Dev Tunnel ID (default: same as name)")
+    p.add_argument("--port", type=int, default=2222, help="Forwarded port (default: 2222)")
+    p.add_argument("--token", default="", help="256-bit hex HMAC token (omit to enter privately, or '-' for stdin)")
+    p.add_argument("--default", action="store_true", help="Set as the default devbox")
+    a = p.parse_args(argv)
+
+    raw_tok = a.token
+    if raw_tok == "-":
+        raw_tok = sys.stdin.read().strip()
+    elif not raw_tok:
+        raw_tok = getpass.getpass(f"Paste HMAC token for '{a.name}': ").strip()
+    parse_hex_token(raw_tok)
+
+    data = load_hosts()
+    data["hosts"][a.name] = {
+        "tunnel": a.tunnel or a.name,
+        "port": a.port,
+        "token": raw_tok.strip().lower(),
+    }
+    if a.default or not data.get("default"):
+        data["default"] = a.name
+    save_hosts(data)
+    mark = " (default)" if data["default"] == a.name else ""
+    print(f"Saved devbox '{a.name}' -> tunnel='{a.tunnel or a.name}' port={a.port}{mark}")
+
+
+def cmd_list() -> None:
+    data = load_hosts()
+    hosts = data["hosts"]
+    if not hosts:
+        if os.path.exists(LEGACY_TOKEN_FILE):
+            print(f"* my-devbox (legacy token file: {LEGACY_TOKEN_FILE}, port 2222)")
+        else:
+            print("No devboxes configured. Run 'devbox add <name> --tunnel <id> --port 2222'.")
+        return
+    def_name = data.get("default", "")
+    print(f"{'':2s}{'NAME':20s} {'TUNNEL':24s} {'PORT':6s} {'LOCAL'}")
+    for name, entry in sorted(hosts.items()):
+        mark = "*" if name == def_name else " "
+        port = int(entry.get("port") or 2222)
+        status = "connected" if port_open(port) else "idle"
+        print(f"{mark} {name:20s} {entry.get('tunnel', name):24s} {port:<6d} {status}")
+
+
+def cmd_default(argv: list[str]) -> None:
+    if len(argv) != 1:
+        print("Usage: devbox default <name>", file=sys.stderr)
+        sys.exit(1)
+    name = argv[0]
+    data = load_hosts()
+    if name not in data["hosts"]:
+        print(f"devbox: unknown host '{name}'.", file=sys.stderr)
+        sys.exit(1)
+    data["default"] = name
+    save_hosts(data)
+    print(f"Default devbox set to '{name}'.")
+
+
+def cmd_remove(argv: list[str]) -> None:
+    if len(argv) != 1:
+        print("Usage: devbox remove <name>", file=sys.stderr)
+        sys.exit(1)
+    name = argv[0]
+    data = load_hosts()
+    if name not in data["hosts"]:
+        print(f"devbox: unknown host '{name}'.", file=sys.stderr)
+        sys.exit(1)
+    del data["hosts"][name]
+    if data.get("default") == name:
+        data["default"] = next(iter(data["hosts"]), "")
+    save_hosts(data)
+    print(f"Removed devbox '{name}'.")
+
+
+def main() -> None:
+    if len(sys.argv) >= 2 and sys.argv[1] in ("add", "list", "ls", "default", "remove", "rm"):
+        sub = sys.argv[1]
+        rest = sys.argv[2:]
+        if sub == "add":
+            cmd_add(rest)
+        elif sub in ("list", "ls"):
+            cmd_list()
+        elif sub == "default":
+            cmd_default(rest)
+        elif sub in ("remove", "rm"):
+            cmd_remove(rest)
+        return
+
+    parser = argparse.ArgumentParser(
+        prog="devbox",
+        description="Connect to a Windows Dev Box ConPTY terminal over Azure Dev Tunnels.",
+        epilog="Subcommands: devbox add | devbox list | devbox default <name> | devbox remove <name>",
+    )
+    parser.add_argument("-H", "--host", default=None, help="Configured devbox name")
+    parser.add_argument("-t", "--tunnel", default=None, help="Override Azure Dev Tunnel ID")
+    parser.add_argument("-p", "--port", type=int, default=None, help="Override local/remote port")
+    parser.add_argument("-c", "--command", default="", help="Remote command/shell to run instead of default PowerShell")
+    parser.add_argument("--keep-tunnel", action="store_true", help="Leave auto-started devtunnel running on exit")
+    parser.add_argument("rest", nargs="*", help="[host_name] [command...]")
+    args = parser.parse_args()
+
+    host_name = args.host
+    command = args.command
+    rest = list(args.rest)
+
+    if not host_name and rest:
+        known = load_hosts()["hosts"]
+        if rest[0] in known:
+            host_name = rest.pop(0)
+    if rest and not command:
+        command = " ".join(rest).strip()
+
+    name, tunnel, port, secret = resolve_target(host_name, args.tunnel, args.port)
+    sock, tunnel_proc = connect_or_start_tunnel(name, tunnel, port, args.keep_tunnel)
+    try:
+        rc = run_session(sock, port, secret, command)
+        sys.exit(rc)
+    finally:
+        if tunnel_proc is not None and not args.keep_tunnel:
+            try:
+                tunnel_proc.terminate()
+                tunnel_proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    tunnel_proc.kill()
+                except Exception:
+                    pass
+
+
+if __name__ == "__main__":
+    main()
