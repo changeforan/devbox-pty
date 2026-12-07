@@ -135,35 +135,55 @@ def connect_or_start_tunnel(name: str, tunnel_id: str, port: int, keep_tunnel: b
 
     os.makedirs(STATE_DIR, exist_ok=True)
     log_path = os.path.join(STATE_DIR, f"tunnel-{name}.log")
-    log_f = open(log_path, "ab")
-    print(f"Connecting devtunnel '{tunnel_id}' (127.0.0.1:{port})...", file=sys.stderr, flush=True)
-    proc = subprocess.Popen(
-        [devtunnel, "connect", tunnel_id],
-        stdin=subprocess.DEVNULL,
-        stdout=log_f,
-        stderr=subprocess.STDOUT,
-        start_new_session=keep_tunnel,
-    )
-    deadline = time.time() + 18.0
-    while time.time() < deadline:
-        if proc.poll() is not None:
-            print(f"devbox: 'devtunnel connect {tunnel_id}' exited early. See {log_path}", file=sys.stderr)
-            try:
-                with open(log_path, "r", encoding="utf-8", errors="replace") as rf:
-                    print(rf.read()[-800:], file=sys.stderr)
-            except Exception:
-                pass
-            sys.exit(1)
-        try:
-            sock = socket.create_connection(("127.0.0.1", port), timeout=1.0)
-            sock.settimeout(10.0)
-            return sock, proc
-        except OSError:
-            time.sleep(0.2)
 
-    print(f"devbox: timed out waiting for 127.0.0.1:{port} via tunnel '{tunnel_id}'.", file=sys.stderr)
-    print(f"        Check that DevboxPtyAgent is running on the remote Windows machine (log: {log_path}).", file=sys.stderr)
-    proc.terminate()
+    for attempt in range(2):
+        log_f = open(log_path, "wb")
+        print(f"Connecting devtunnel '{tunnel_id}' (127.0.0.1:{port})...", file=sys.stderr, flush=True)
+        proc = subprocess.Popen(
+            [devtunnel, "connect", tunnel_id],
+            stdin=subprocess.DEVNULL,
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+            start_new_session=keep_tunnel,
+        )
+        deadline = time.time() + 18.0
+        reauth = False
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                log_f.close()
+                out = ""
+                try:
+                    with open(log_path, "r", encoding="utf-8", errors="replace") as rf:
+                        out = rf.read().strip()
+                except Exception:
+                    pass
+                low = out.lower()
+                if attempt == 0 and ("login token expired" in low or "not logged in" in low):
+                    print("devbox: devtunnel session expired — running 'devtunnel user login'...", file=sys.stderr, flush=True)
+                    lr = subprocess.run([devtunnel, "user", "login"])
+                    if lr.returncode == 0:
+                        reauth = True
+                        break
+                    sys.exit(lr.returncode or 1)
+                print(f"devbox: 'devtunnel connect {tunnel_id}' exited early. See {log_path}", file=sys.stderr)
+                if out:
+                    print(out[-800:], file=sys.stderr)
+                sys.exit(1)
+            try:
+                sock = socket.create_connection(("127.0.0.1", port), timeout=1.0)
+                sock.settimeout(10.0)
+                return sock, proc
+            except OSError:
+                time.sleep(0.2)
+
+        if reauth:
+            continue
+
+        print(f"devbox: timed out waiting for 127.0.0.1:{port} via tunnel '{tunnel_id}'.", file=sys.stderr)
+        print(f"        Check that DevboxPtyAgent is running on the remote Windows machine (log: {log_path}).", file=sys.stderr)
+        proc.terminate()
+        sys.exit(1)
+
     sys.exit(1)
 
 
