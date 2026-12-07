@@ -519,7 +519,8 @@ public static class DevboxPtyServer
                     }
                     else if (ftype == 0x04)
                     {
-                        // Keepalive ping - ignore
+                        // Keepalive ping -> echo pong
+                        try { SendFrame(ns, writeLock, 0x04, null, 0, 0); } catch { }
                     }
                 }
             }
