@@ -16,9 +16,9 @@ if (-not (Test-Path $TokenFile)) {
     Write-Error "Token file not found: $TokenFile"
     exit 1
 }
-$tokenHex = (Get-Content -Raw $TokenFile).Trim()
-if ($tokenHex.Length -lt 32 -or ($tokenHex.Length % 2) -ne 0) {
-    Write-Error "Token in $TokenFile must be an even-length hex string of at least 32 characters."
+$tokenStr = (Get-Content -Raw $TokenFile).Trim()
+if ($tokenStr.Length -lt 6) {
+    Write-Error "Token in $TokenFile must be at least 6 characters."
     exit 1
 }
 
@@ -157,6 +157,18 @@ public static class DevboxPtyServer
 
     private static int _sessionSeq = 0;
 
+    private static bool IsHex64(string s)
+    {
+        if (s == null || s.Length != 64) return false;
+        for (int i = 0; i < 64; i++)
+        {
+            char c = s[i];
+            bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!ok) return false;
+        }
+        return true;
+    }
+
     private static byte[] HexToBytes(string hex)
     {
         byte[] bytes = new byte[hex.Length / 2];
@@ -165,6 +177,34 @@ public static class DevboxPtyServer
             bytes[i] = Convert.ToByte(hex.Substring(i * 2, 2), 16);
         }
         return bytes;
+    }
+
+    private static byte[] Pbkdf2Sha256(byte[] password, byte[] salt, int iterations)
+    {
+        byte[] saltBlock = new byte[salt.Length + 4];
+        Buffer.BlockCopy(salt, 0, saltBlock, 0, salt.Length);
+        saltBlock[salt.Length + 3] = 1; // INT_32_BE(1)
+        using (HMACSHA256 hmac = new HMACSHA256(password))
+        {
+            byte[] u = hmac.ComputeHash(saltBlock);
+            byte[] result = new byte[u.Length];
+            Buffer.BlockCopy(u, 0, result, 0, u.Length);
+            for (int i = 1; i < iterations; i++)
+            {
+                u = hmac.ComputeHash(u);
+                for (int j = 0; j < result.Length; j++) result[j] ^= u[j];
+            }
+            return result;
+        }
+    }
+
+    private static byte[] DeriveKey(string tokenStr)
+    {
+        if (IsHex64(tokenStr))
+        {
+            return HexToBytes(tokenStr);
+        }
+        return Pbkdf2Sha256(Encoding.UTF8.GetBytes(tokenStr), Encoding.UTF8.GetBytes("devbox-pty-v2"), 100000);
     }
 
     private static bool FixedTimeEquals(byte[] a, byte[] b)
@@ -216,9 +256,9 @@ public static class DevboxPtyServer
         return (b[off] << 24) | (b[off + 1] << 16) | (b[off + 2] << 8) | b[off + 3];
     }
 
-    public static void Run(int port, string tokenHex, string defaultShell)
+    public static void Run(int port, string tokenStr, string defaultShell)
     {
-        byte[] secret = HexToBytes(tokenHex);
+        byte[] secret = DeriveKey(tokenStr);
         TcpListener listener = new TcpListener(IPAddress.Loopback, port);
         listener.Start();
         Console.WriteLine(string.Format("[{0}] Devbox ConPTY server listening on 127.0.0.1:{1} (shell: {2})",
@@ -283,6 +323,7 @@ public static class DevboxPtyServer
             {
                 Console.WriteLine(string.Format("[{0}] Session #{1} REJECTED (bad auth)", DateTime.Now.ToString("HH:mm:ss"), sid));
                 Console.Out.Flush();
+                Thread.Sleep(500);
                 return;
             }
 
@@ -539,4 +580,4 @@ if (-not ("DevboxPtyServer" -as [type])) {
     Add-Type -TypeDefinition $csharp -Language CSharp
 }
 
-[DevboxPtyServer]::Run($Port, $tokenHex, $DefaultShell)
+[DevboxPtyServer]::Run($Port, $tokenStr, $DefaultShell)

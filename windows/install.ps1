@@ -11,13 +11,14 @@
     irm https://raw.githubusercontent.com/changeforan/devbox-pty/main/windows/install.ps1 | iex
 
 .EXAMPLE
-    # Custom tunnel name and port (useful when running multiple devboxes at once):
+    # Custom tunnel name, port, and/or short secret:
     $env:DEVBOX_NAME="work-box"; $env:DEVBOX_PORT="2223"
     irm https://raw.githubusercontent.com/changeforan/devbox-pty/main/windows/install.ps1 | iex
 #>
 param(
     [string]$Name = $env:DEVBOX_NAME,
     [int]$Port = $(if ($env:DEVBOX_PORT) { [int]$env:DEVBOX_PORT } else { 2222 }),
+    [string]$Token = $env:DEVBOX_TOKEN,
     [string]$Repo = $(if ($env:DEVBOX_REPO) { $env:DEVBOX_REPO } else { "changeforan/devbox-pty" }),
     [string]$Branch = $(if ($env:DEVBOX_BRANCH) { $env:DEVBOX_BRANCH } else { "main" }),
     [switch]$RotateToken,
@@ -130,19 +131,49 @@ foreach ($file in @("devbox-pty-server.ps1", "supervisor.ps1", "uninstall.ps1"))
     }
 }
 
-# 5. Generate (or keep) unique 256-bit HMAC shared secret
-$tokPath = Join-Path $installDir "token"
-if ($RotateToken -or -not (Test-Path $tokPath)) {
-    $bytes = New-Object byte[] 32
+# 5. Generate (or keep) short mixed alphanumeric secret (or use custom -Token / $env:DEVBOX_TOKEN)
+function New-ShortToken([int]$Length = 10) {
+    # 56 unambiguous chars (omits 0/O, 1/I/l) -> ~58 bits at length 10, stretched via PBKDF2-HMAC-SHA256
+    $alphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
     $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
-    $rng.GetBytes($bytes)
-    $rng.Dispose()
-    $tokenHex = ([BitConverter]::ToString($bytes) -replace '-', '').ToLower()
-    [System.IO.File]::WriteAllText($tokPath, $tokenHex, $utf8NoBom)
-    Write-Host "    Generated new 256-bit HMAC token: $tokPath"
+    try {
+        while ($true) {
+            $chars = New-Object char[] $Length
+            $buf = New-Object byte[] 1
+            $i = 0
+            while ($i -lt $Length) {
+                $rng.GetBytes($buf)
+                if ($buf[0] -lt 224) { # 224 = 56 * 4 (unbiased)
+                    $chars[$i] = $alphabet[$buf[0] % 56]
+                    $i++
+                }
+            }
+            $s = -join $chars
+            if (($s -cmatch '[a-z]') -and ($s -cmatch '[A-Z]') -and ($s -match '[0-9]')) {
+                return $s
+            }
+        }
+    } finally {
+        $rng.Dispose()
+    }
+}
+
+$tokPath = Join-Path $installDir "token"
+if ($Token) {
+    $tokenVal = $Token.Trim()
+    if ($tokenVal.Length -lt 6) {
+        Write-Error "Custom token must be at least 6 characters."
+        exit 1
+    }
+    [System.IO.File]::WriteAllText($tokPath, $tokenVal, $utf8NoBom)
+    Write-Host "    Saved custom pairing secret: $tokPath"
+} elseif ($RotateToken -or -not (Test-Path $tokPath)) {
+    $tokenVal = New-ShortToken 10
+    [System.IO.File]::WriteAllText($tokPath, $tokenVal, $utf8NoBom)
+    Write-Host "    Generated new pairing secret: $tokPath"
 } else {
-    $tokenHex = (Get-Content -Raw $tokPath).Trim()
-    Write-Host "    Keeping existing HMAC token: $tokPath (use -RotateToken to regenerate)"
+    $tokenVal = (Get-Content -Raw $tokPath).Trim()
+    Write-Host "    Keeping existing pairing secret: $tokPath (use -RotateToken to regenerate)"
 }
 icacls.exe $tokPath /inheritance:r /grant "${currentUser}:F" /grant "*S-1-5-18:F" /grant "*S-1-5-32-544:F" | Out-Null
 
@@ -247,8 +278,9 @@ Write-Host "  Tunnel ID  : $Name (private / owner-only)"
 Write-Host "  Local port : 127.0.0.1:$Port"
 Write-Host "  Auto-start : $autoStartMode"
 Write-Host "  Logs       : $installDir\supervisor.log"
+Write-Host "  Pairing code : $tokenVal" -ForegroundColor Yellow
 Write-Host ""
 Write-Host "Run this on your Linux/macOS machine to pair this devbox:" -ForegroundColor Cyan
-Write-Host "  devbox add $Name --tunnel $Name --port $Port --token $tokenHex" -ForegroundColor White
+Write-Host "  devbox add $Name --tunnel $Name --port $Port --token $tokenVal" -ForegroundColor White
 Write-Host ""
-Write-Host "(Or omit --token to paste the secret privately without shell history.)" -ForegroundColor DarkGray
+Write-Host "(Or omit --token to enter the code privately without shell history.)" -ForegroundColor DarkGray

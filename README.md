@@ -34,10 +34,10 @@ irm https://raw.githubusercontent.com/changeforan/devbox-pty/main/windows/instal
 
 The installer will:
 1. Install `Microsoft.devtunnel` via `winget` if missing and prompt `devtunnel user login` if needed.
-2. Generate a unique 256-bit HMAC secret in `%USERPROFILE%\.devbox-pty\token` (ACL restricted to your user, `SYSTEM`, and `Administrators`).
+2. Generate a short, easy-to-type 10-character mixed alphanumeric pairing code (like `h7mGz9X4Kp`, excluding ambiguous `0/O/1/I/l`; or pass `$env:DEVBOX_TOKEN="yourCode9X"` for a custom secret >= 6 chars) in `%USERPROFILE%\.devbox-pty\token` (ACL restricted to your user, `SYSTEM`, and `Administrators`).
 3. Create a **private (owner-only)** persistent Azure Dev Tunnel on loopback port `2222` (or your chosen port).
 4. Install and start a hidden background supervisor (`DevboxPtyAgent`) that auto-starts at Windows logon and restarts `devtunnel host` automatically after sleep/hibernation.
-5. Print the pairing command for Linux/macOS.
+5. Print the pairing code and command for Linux/macOS.
 
 ### 2. On Linux / macOS
 
@@ -87,7 +87,7 @@ devbox -c "cmd.exe"     # run a custom shell/command
 ### Defense-in-depth layers
 1. **Loopback-only binding:** Both the Windows server and local `devtunnel connect` bind exclusively to `127.0.0.1` — nothing is exposed to your LAN, Wi-Fi, or Azure VNet.
 2. **Owner-only Dev Tunnel access:** Tunnels are created with default private access (`Access control: {}`, never `--allow-anonymous`). Only your Microsoft Entra ID (or GitHub) account can connect, and all traffic is encrypted in transit by Azure Dev Tunnels (TLS + SSH tunnel framing).
-3. **256-bit HMAC-SHA256 challenge-response:** Before creating any ConPTY or process, the Windows server sends a fresh 32-byte cryptographic random nonce and verifies `HMAC-SHA256(token, nonce)` in constant time. The secret is never sent over the wire and handshakes cannot be replayed.
+3. **PBKDF2-HMAC-SHA256 + Challenge-Response:** The short alphanumeric pairing code (10 unambiguous chars ≈ 58 bits of entropy, or a custom secret) is stretched to a 256-bit HMAC key via 100,000 rounds of PBKDF2-HMAC-SHA256 (legacy 64-char hex tokens remain supported). Before creating any ConPTY or process, the Windows server sends a fresh 32-byte cryptographic random nonce, verifies `HMAC-SHA256(key, nonce)` in constant time, and applies a 500ms delay on failed attempts. The secret is never sent over the wire and handshakes cannot be replayed.
 4. **Least privilege:** The Windows auto-start task runs with `RunLevel=Limited` (non-elevated) under your logged-in user account.
 
 ### Auto-start & Windows Restart behavior

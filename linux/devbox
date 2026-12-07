@@ -61,17 +61,18 @@ def save_hosts(data: dict) -> None:
     os.replace(tmp, HOSTS_FILE)
 
 
-def parse_hex_token(raw: str) -> bytes:
+def derive_key(raw: str) -> bytes:
     s = raw.strip()
-    try:
-        b = bytes.fromhex(s)
-    except ValueError:
-        print("devbox: token must be a valid hex string.", file=sys.stderr)
+    if len(s) < 6:
+        print("devbox: token must be at least 6 characters.", file=sys.stderr)
         sys.exit(1)
-    if len(b) < 16:
-        print("devbox: token is too short (expected at least 32 hex chars).", file=sys.stderr)
-        sys.exit(1)
-    return b
+    # Backwards compatible with legacy 64-char hex tokens
+    if len(s) == 64:
+        try:
+            return bytes.fromhex(s)
+        except ValueError:
+            pass
+    return hashlib.pbkdf2_hmac("sha256", s.encode("utf-8"), b"devbox-pty-v2", 100000, 32)
 
 
 def port_open(port: int, timeout: float = 0.2) -> bool:
@@ -92,7 +93,7 @@ def resolve_target(host_name: str | None, cli_tunnel: str | None, cli_port: int 
         entry = hosts[host_name]
         tunnel = cli_tunnel or entry.get("tunnel") or host_name
         port = cli_port or int(entry.get("port") or 2222)
-        tok = parse_hex_token(env_tok or entry["token"])
+        tok = derive_key(env_tok or entry["token"])
         return host_name, tunnel, port, tok
 
     if not host_name:
@@ -101,7 +102,7 @@ def resolve_target(host_name: str | None, cli_tunnel: str | None, cli_port: int 
             entry = hosts[def_name]
             tunnel = cli_tunnel or entry.get("tunnel") or def_name
             port = cli_port or int(entry.get("port") or 2222)
-            tok = parse_hex_token(env_tok or entry["token"])
+            tok = derive_key(env_tok or entry["token"])
             return def_name, tunnel, port, tok
 
     # Backwards-compatible fallback to ~/.config/devbox-pty/token or DEVBOX_TOKEN
@@ -112,7 +113,7 @@ def resolve_target(host_name: str | None, cli_tunnel: str | None, cli_port: int 
                 raw_tok = f.read().strip()
         tunnel = cli_tunnel or os.environ.get("DEVBOX_TUNNEL", "my-devbox")
         port = cli_port or int(os.environ.get("DEVBOX_PORT", "2222"))
-        return host_name or tunnel, tunnel, port, parse_hex_token(raw_tok)
+        return host_name or tunnel, tunnel, port, derive_key(raw_tok)
 
     if host_name:
         print(f"devbox: unknown host '{host_name}'. Run 'devbox list' or 'devbox add {host_name} ...'.", file=sys.stderr)
@@ -326,7 +327,7 @@ def cmd_add(argv: list[str]) -> None:
     p.add_argument("name", help="Short local name (e.g. devbox-work)")
     p.add_argument("--tunnel", default="", help="Azure Dev Tunnel ID (default: same as name)")
     p.add_argument("--port", type=int, default=2222, help="Forwarded port (default: 2222)")
-    p.add_argument("--token", default="", help="256-bit hex HMAC token (omit to enter privately, or '-' for stdin)")
+    p.add_argument("--token", default="", help="Pairing secret (e.g. h7mGz9X4Kp; omit to enter privately, or '-' for stdin)")
     p.add_argument("--default", action="store_true", help="Set as the default devbox")
     a = p.parse_args(argv)
 
@@ -334,14 +335,14 @@ def cmd_add(argv: list[str]) -> None:
     if raw_tok == "-":
         raw_tok = sys.stdin.read().strip()
     elif not raw_tok:
-        raw_tok = getpass.getpass(f"Paste HMAC token for '{a.name}': ").strip()
-    parse_hex_token(raw_tok)
+        raw_tok = getpass.getpass(f"Enter pairing code for '{a.name}': ").strip()
+    derive_key(raw_tok)
 
     data = load_hosts()
     data["hosts"][a.name] = {
         "tunnel": a.tunnel or a.name,
         "port": a.port,
-        "token": raw_tok.strip().lower(),
+        "token": raw_tok.strip(),
     }
     if a.default or not data.get("default"):
         data["default"] = a.name
