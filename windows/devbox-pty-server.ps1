@@ -47,7 +47,9 @@ public static class DevboxPtyServer
 {
     private const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
     private const int PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = 0x00020016;
+    private const int STARTF_USESTDHANDLES = 0x00000100;
     private const uint INFINITE = 0xFFFFFFFF;
+    private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct COORD
@@ -382,6 +384,14 @@ public static class DevboxPtyServer
 
             STARTUPINFOEX si = new STARTUPINFOEX();
             si.StartupInfo.cb = Marshal.SizeOf(typeof(STARTUPINFOEX));
+            // Explicitly set stdio handles to INVALID_HANDLE_VALUE so when the server
+            // runs daemonized with redirected stdout/stderr (e.g. via supervisor.ps1),
+            // Windows attaches the child's stdio to the ConPTY instead of inheriting
+            // the parent's log file handles.
+            si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            si.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
+            si.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
+            si.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
             si.lpAttributeList = attrList;
 
             string workDir = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);

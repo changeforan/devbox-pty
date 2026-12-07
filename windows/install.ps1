@@ -52,7 +52,8 @@ $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 
 Write-Host "==> Setting up devbox-pty (tunnel='$Name', port=$Port, user='$currentUser')" -ForegroundColor Cyan
 
-# 1. Stop any existing devbox-pty processes cleanly
+# 1. Stop any existing devbox-pty task & processes cleanly
+Stop-ScheduledTask -TaskName "DevboxPtyAgent" -ErrorAction SilentlyContinue
 foreach ($pf in @("supervisor.pid", "tunnel.pid", "server.pid")) {
     $pp = Join-Path $installDir $pf
     if (Test-Path $pp) {

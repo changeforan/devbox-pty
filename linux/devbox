@@ -238,6 +238,9 @@ def run_session(sock: socket.socket, port: int, secret: bytes, command: str) -> 
     stdin_fd = sys.stdin.fileno()
     stdout_fd = sys.stdout.fileno()
     is_tty = os.isatty(stdin_fd)
+    if is_tty and os.isatty(sys.stderr.fileno()):
+        sys.stderr.write("\r\x1b[2K")
+        sys.stderr.flush()
     old_tcattr = None
     winch_r, winch_w = os.pipe()
     os.set_blocking(winch_r, False)
