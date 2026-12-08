@@ -8,7 +8,9 @@ On corporate/hybrid-joined or Entra ID Windows Dev Boxes, Windows OpenSSH public
 
 `devbox-pty` solves this cleanly by running a small loopback-only ConPTY terminal server directly inside your logged-in Windows session behind your private, Entra-ID-authenticated Azure Dev Tunnel:
 
-- **Full native terminal experience** in Ghostty / Alacritty / Kitty / iTerm2 / tmux (UTF-8, 24-bit color, arrow keys, Tab completion, `Ctrl+C`, automatic `SIGWINCH` window resize).
+- **Built-in persistent sessions (`tmux`-style detach/reattach):** disconnecting, closing your terminal tab, or sleeping your laptop leaves remote PowerShell / builds / agents running on Windows; reconnecting replays recent scrollback (128 KB) and reattaches right where you left off.
+- **Multiple sessions & multiple clients:** open independent shells with `devbox -s work` or `devbox --new`; attaching two clients to the *same* session name cleanly detaches the previous client (`tmux attach -d` style) so stale half-open connections never block you.
+- **Full native terminal experience** in Ghostty / Alacritty / Kitty / iTerm2 / tmux (UTF-8, 24-bit color, arrow keys, Tab completion, `Ctrl+C`, automatic `SIGWINCH` window resize, detach hotkey `Ctrl+] d`).
 - **Zero external dependencies:** pure PowerShell + inline Win32 ConPTY (`CreatePseudoConsole`) on Windows; pure Python 3 stdlib on Linux/macOS.
 - **Auto-starts on Windows logon** via a non-elevated hidden Scheduled Task (or `HKCU\...\Run` fallback) with a self-healing supervisor that automatically restarts `devtunnel host` after hibernation, sleep, or network drops.
 - **Multi-DevBox support:** pair as many Windows machines as you want and switch with `devbox <name>`.
@@ -57,12 +59,22 @@ devbox add work-box --tunnel work-box --port 2222
 Connect anytime from any terminal:
 
 ```bash
-devbox                  # default devbox
-devbox work-box         # specific devbox
-devbox list             # list configured devboxes & live status
-devbox default work-box # set default devbox
-devbox -c "cmd.exe"     # run a custom shell/command
+devbox                        # attach/create persistent 'main' session on default devbox
+devbox work-box               # attach/create persistent 'main' session on work-box
+devbox work-box -s build      # attach/create named persistent session 'build'
+devbox work-box --new         # start an additional persistent session (s1, s2, ...)
+devbox sessions work-box      # list live persistent sessions on work-box
+devbox kill build work-box    # kill a remote persistent session
+devbox list                   # list configured devboxes & live status
+devbox default work-box       # set default devbox
+devbox -c "cmd.exe /c whoami" # run a one-shot ephemeral command (does not touch 'main')
 ```
+
+Inside an interactive persistent session, press **`Ctrl+]` then `d`** (or simply close the terminal tab) to detach while keeping remote processes running. Type `exit` to terminate the remote session normally.
+
+### Multiple clients on the same Dev Box
+- **Independent shells:** Open as many tabs/clients as you want using different session names (`devbox`, `devbox -s work`, `devbox --new`). Each runs its own persistent `pwsh` + ConPTY over the same Dev Tunnel.
+- **Same session name:** If a second client attaches to a session that is already attached (e.g., `devbox` from another tab or after a Wi-Fi drop), the new client takes over and cleanly detaches the previous client (`tmux attach -d` style) without killing the remote shell.
 
 ---
 
